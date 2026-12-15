@@ -29,7 +29,7 @@ enum : uint16_t { kOpVendorLeMeta = 0xfce9, kOpReadLocalVersion = 0x1001, kOpRes
                   kOpResolvingRemove = 0x2028, kOpResolvingClear = 0x2029, kOpResolutionEnable = 0x202d,
                   kOpPrivacyMode = 0x204e, kOpHciReset = 0x0c03, kOpCreateConnection = 0x0405,
                   kOpDisconnect = 0x0406, kOpAcceptConnection = 0x0409, kOpExtScanEnable = 0x2042,
-                  kOpExtAdvEnable = 0x2039 };
+                  kIrkOpExtAdvEnable = 0x2039 };
 enum : uint8_t { kIrkSubAdd = 0x02, kIrkSubRemove = 0x03, kIrkSubClear = 0x04 };
 enum : uint8_t { kPrivacyModeNetwork = 0x00, kPrivacyModeDevice = 0x01 };
 enum : uint8_t { kEvtCommandComplete = 0x0e, kEvtConnectionComplete = 0x03, kEvtDisconnectionComplete = 0x05 };
@@ -127,7 +127,7 @@ static const uint8_t kIrkMarker[3] = {uint8_t(kOpReadLocalVersion & 0xff), uint8
 static const uint8_t kIrkEnable[4] = {uint8_t(kOpResolutionEnable & 0xff), uint8_t(kOpResolutionEnable >> 8), 1, 1};
 static const uint8_t kIrkDisable[4] = {uint8_t(kOpResolutionEnable & 0xff), uint8_t(kOpResolutionEnable >> 8), 1, 0};
 static const uint8_t kScanDisable[9] = {uint8_t(kOpExtScanEnable & 0xff), uint8_t(kOpExtScanEnable >> 8), 6, 0, 0, 0, 0, 0, 0};
-static const uint8_t kAdvDisableAll[5] = {uint8_t(kOpExtAdvEnable & 0xff), uint8_t(kOpExtAdvEnable >> 8), 2, 0, 0};
+static const uint8_t kAdvDisableAll[5] = {uint8_t(kIrkOpExtAdvEnable & 0xff), uint8_t(kIrkOpExtAdvEnable >> 8), 2, 0, 0};
 
 // If event is the Command Complete of expectedOpcode, rewrites it in place into 0xFCE9's with the given status,
 // sets *matched (if non-null) to true, and returns the new length (6); otherwise returns length unchanged.
