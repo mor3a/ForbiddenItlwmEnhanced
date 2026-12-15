@@ -68,6 +68,7 @@ volatile uint32_t itlAWDLUmiPending, itlAWDLUmiGo;
 volatile uint64_t itlAWDLUmiAtUS;
 // 1 while the companion low-latency interface (llw0 / Continuity Camera) is active.
 volatile uint32_t itlAWDLLlwActive;
+extern void itlAWDLTouchLlwTraffic();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -1221,8 +1222,8 @@ void ItlAWDLInterface::observeDataFrame(const uint8_t *frame, size_t length)
     }
     // Plain RFC 1042 IPv6 (no Apple AWDL header) belongs exclusively to llw0 (Continuity Camera).
     if (view.ip.lowLatency) {
-        if (companionLLW)
-            companionLLW->deliverDataFrame(view);
+        if (companionLLW && companionLLW->deliverDataFrame(view))
+            itlAWDLTouchLlwTraffic();
         return;
     }
     if (view.ip.minExtension != 3 || view.ip.presence != 4) {
@@ -1425,6 +1426,7 @@ bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t le
     frame.length = uint16_t(length);
     frame.lowLatency = 1;
     ++transmitQueued;
+    itlAWDLTouchLlwTraffic();
     return true;
 }
 
@@ -2501,6 +2503,7 @@ IOReturn ItlAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
     llwParamsStored = true;
     ++llwParamsSets;
     setProperty("ItlwmLLWParamsSets", llwParamsSets, 32);
+    itlAWDLTouchLlwTraffic();
     return kIOReturnSuccess;
 }
 

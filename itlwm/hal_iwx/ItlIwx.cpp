@@ -688,6 +688,12 @@ static uint32_t awdlSchedMacChanFollowed, awdlSchedMacChanUnusable, awdlSchedMac
 extern volatile uint32_t itlAWDLUmiPending, itlAWDLUmiGo;
 extern volatile uint64_t itlAWDLUmiAtUS;
 extern volatile uint32_t itlAWDLLlwActive;
+// Opt-in low-latency flags for active llw0 (Continuity Camera) streams (-itlawdlrtgate, -itlawdlrtnoch6; both off by
+// default). Refreshed for 5 s while llw0 RX/TX frames move so idle awdl0 / AirDrop traffic is untouched.
+static bool awdlCoexRtGate, awdlCoexRtNoCh6;
+static constexpr uint64_t kAwdlLlwLeaseUS = 5000000ULL;
+static volatile uint64_t awdlCoexLlwUntilUS;
+static uint32_t awdlCoexRtGateBypass, awdlCoexRtGateVo, awdlSchedCh6SuppressedRealtime;
 static bool awdlUmi;
 static uint32_t awdlUmiInAw, awdlUmiUntimed, awdlUmiLate;
 // itlschedlead=N us: how long before each run of macOS's plan the session is
@@ -6964,6 +6970,19 @@ constexpr uint32_t kAwdlCoexTxPeriodMS = 113;
 constexpr uint64_t kAwdlCoexTxStuckUS = 1000000;
 constexpr uint32_t kAwdlCoexTxSetupTries = 3;
 static bool awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexSending, awdlCoexAddrKnown;
+static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)
+{
+    const uint64_t until = __atomic_load_n(&awdlCoexLlwUntilUS, __ATOMIC_RELAXED);
+    return until && nowUS < until;
+}
+void itlAWDLTouchLlwTraffic()
+{
+    if (!awdlCoexRtGate && !awdlCoexRtNoCh6)
+        return;
+    const uint64_t want = awdlUptimeUS() + kAwdlLlwLeaseUS;
+    if (want > __atomic_load_n(&awdlCoexLlwUntilUS, __ATOMIC_RELAXED))
+        __atomic_store_n(&awdlCoexLlwUntilUS, want, __ATOMIC_RELAXED);
+}
 // The pending sync frame carries macOS's unicast MI (the only sync frame addressed to one peer). Its firmware TX
 // status goes back to IO80211 as data-path event 0x45 (AirportItlwmV2.cpp, itlAWDLUmiTxResult): acked only when
 // the firmware reported this frame itself as sent; a timeout, flush, restart or failed submit reports not acked.
@@ -7428,7 +7447,10 @@ static uint32_t awdlPeerGateHolds, awdlPeerGateForced, awdlPeerPauses;
 // (at most the away run, 450 ms), or dozing outside the start of its AW; past that limit it opens rather than starve.
 static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)
 {
-    if (!awdlCoexGate || !awdlPeerScheduleCurrent(p)) {
+    const bool rtGateActive = awdlCoexRtGate && awdlCoexLlwTrafficActive(now);
+    if (!awdlCoexGate || rtGateActive || !awdlPeerScheduleCurrent(p)) {
+        if (rtGateActive && awdlCoexGate && awdlPeerScheduleCurrent(p))
+            ++awdlCoexRtGateBypass;
         p.gateSinceUS = 0;
         p.gateKind = 0;
         return false;
@@ -8247,6 +8269,11 @@ static void awdlCoexPublish()
             }
             root->setProperty("ITLAWDLCoexLowLatency", awdlCoexLowLatency);
             root->setProperty("ITLAWDLCoexLowLatencyResult", awdlCoexLowLatencyResult, 32);
+            root->setProperty("ITLAWDLCoexRtGate", awdlCoexRtGate);
+            root->setProperty("ITLAWDLCoexRtGateBypass", awdlCoexRtGateBypass, 32);
+            root->setProperty("ITLAWDLCoexRtGateVo", awdlCoexRtGateVo, 32);
+            root->setProperty("ITLAWDLSchedRtNoCh6", awdlCoexRtNoCh6);
+            root->setProperty("ITLAWDLSchedCh6SuppressedRealtime", awdlSchedCh6SuppressedRealtime, 32);
             root->setProperty("ITLAWDLCoexHolds", awdlCoexHolds, 32);
             root->setProperty("ITLAWDLCoexHoldTicks", awdlCoexHoldTicks, 32);
             root->setProperty("ITLAWDLCoexHoldForced", awdlCoexHoldForced, 32);
@@ -9838,6 +9865,9 @@ awdlCoexTxTask(void *arg)
             nextMS = 1;
         if (awdlCoexGate && awdlCoexGateSinceUS && running && awdlCoexGeneration == sc->sc_generation)
             nextMS = 1;  // Holding for the phone: look again as soon as it may be back.
+        if (awdlCoexRtGate && running && awdlCoexGeneration == sc->sc_generation && awdlCoexData &&
+            awdlCoexLlwTrafficActive(timerNowUS))
+            nextMS = 1;  // -itlawdlrtgate: 1 ms pump cadence while llw0 traffic flows.
         if (running && awdlCoexGeneration == sc->sc_generation && awdlCoexData && awdlAwSync &&
             !dataActive && awdlCoexScheduleCurrent()) {
             // Wake for the phone's next AW on our channel, not just every 20 ms.
@@ -10026,7 +10056,8 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
     const bool schedPeerOwnSlot = awdlPeerSlotsUsable > 1 &&
         ItlAWDL::addedSlotFor(awdlPeers + 1, awdlPeerSlotsUsable - 1, awdlCoexSchedPeer);
     bool gateClosed = false;
-    if (awdlCoexGate && !aggregate && !away && !schedPeerOwnSlot && awdlCoexScheduleCurrent()) {
+    const bool rtGateActive = awdlCoexRtGate && awdlCoexLlwTrafficActive(awdlUptimeUS());
+    if (awdlCoexGate && !aggregate && !away && !schedPeerOwnSlot && !rtGateActive && awdlCoexScheduleCurrent()) {
         const uint64_t gateNowUS = awdlUptimeUS();
         const bool dozing = awdlCoexPeerSchedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
             (!awdlCoexSchedPeerRxUS || gateNowUS - awdlCoexSchedPeerRxUS > kAwdlGateAwakeUS);
@@ -10058,6 +10089,8 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
             }
         }
     } else if (!away) {   // a visit leaves the gate's state for home as it was
+        if (rtGateActive && awdlCoexGate && !aggregate && !schedPeerOwnSlot && awdlCoexScheduleCurrent())
+            ++awdlCoexRtGateBypass;
         awdlCoexGateSinceUS = 0;
         awdlCoexGateKind = 0;
     }
@@ -10401,9 +10434,10 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
                       !timed ? "untimed" : inWindow ? "in AW start" : "outside AW start", unsigned(into), present ? 1 : 0);
         }
         auto *node = ieee80211_ref_node(ic->ic_bss);
+        const bool rtVo = awdlCoexRtGate && awdlCoexLlwTrafficActive(awdlUptimeUS());
         awdlCoexSending = true;
         awdlCoexSendingData = true;
-        const int err = iwx_tx(sc, next, node, EDCA_AC_BE, awdlCoexQueue);
+        const int err = iwx_tx(sc, next, node, rtVo ? EDCA_AC_VO : EDCA_AC_BE, awdlCoexQueue);
         awdlCoexSendingData = false;
         awdlCoexSending = false;
         if (err) {
@@ -10411,6 +10445,8 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
             ++awdlCoexDataTxErrors;
             continue;
         }
+        if (rtVo)
+            ++awdlCoexRtGateVo;
         ++awdlCoexDataTx;
         awdlCoexLastDataUS = awdlUptimeUS();
     }
@@ -11477,10 +11513,11 @@ bool ItlIwx::
 awdlCoexPeerSendSingle(struct iwx_softc *sc, mbuf_t next)
 {
     struct ieee80211com *ic = &sc->sc_ic;
+    const bool rtVo = awdlCoexRtGate && awdlCoexLlwTrafficActive(awdlUptimeUS());
     auto *node = ieee80211_ref_node(ic->ic_bss);
     awdlCoexSending = true;
     awdlCoexSendingData = true;
-    const int err = iwx_tx(sc, next, node, EDCA_AC_BE, awdlCoexQueue);
+    const int err = iwx_tx(sc, next, node, rtVo ? EDCA_AC_VO : EDCA_AC_BE, awdlCoexQueue);
     awdlCoexSendingData = false;
     awdlCoexSending = false;
     if (err) {
@@ -11488,6 +11525,8 @@ awdlCoexPeerSendSingle(struct iwx_softc *sc, mbuf_t next)
         ++awdlCoexDataTxErrors;
         return false;
     }
+    if (rtVo)
+        ++awdlCoexRtGateVo;
     ++awdlCoexDataTx;
     awdlCoexLastDataUS = awdlUptimeUS();
     return true;
@@ -21576,15 +21615,23 @@ awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
             || sc->sc_ic.ic_wcl_scan_requested
 #endif
             ;
+        const bool rtNoCh6 = awdlCoexRtNoCh6 && !scanActive && awdlCoexLlwTrafficActive(nowUS);
         if (usable && awdlSchedExtend && !shared) {
             const uint32_t rx = awdlCoexAwdlData, tx = awdlCoexDataTx;
-            if (rx != awdlSchedExtLastRx || tx != awdlSchedExtLastTx) {
+            if (rx != awdlSchedExtLastRx || tx != awdlSchedExtLastTx || rtNoCh6) {
                 awdlSchedExtLastRx = rx;
                 awdlSchedExtLastTx = tx;
                 awdlSchedExtActiveUS = nowUS;
             }
             const uint8_t ours = uint8_t(awdlCoexChannel);
             if (ours && awdlSchedExtActiveUS && nowUS - awdlSchedExtActiveUS < kAwdlSchedExtHoldUS && !scanActive) {
+                // -itlawdlrtnoch6: during active llw0 video on a cross-channel setup, avoid hopping to
+                // 2.4 GHz channel 6 discovery mid-stream; station AP beacon slots stay intact.
+                if (rtNoCh6 && awdlSchedSpStation != kAwdlSchedCh6Channel) {
+                    for (unsigned n = 0; n < 16; ++n)
+                        if (listenerPlan[n] == kAwdlSchedCh6Channel)
+                            listenerPlan[n] = 0;
+                }
                 ++awdlSchedExtActiveTicks;
                 awdlSchedExtSlots += ItlAWDL::extendListenerPlan(listenerPlan, ours, uint8_t(awdlSchedSpStation), false);
                 memcpy(awdlSchedExtPlan, listenerPlan, sizeof(awdlSchedExtPlan));
@@ -21602,9 +21649,12 @@ awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
         uint8_t ch6Plan[16];
         memcpy(ch6Plan, plan, sizeof(ch6Plan));
         unsigned ch6PeerAdded = 0;
-        const bool ch6Allowed = ItlAWDL::ch6SessionAllowed(
+        const bool ch6Ready = ItlAWDL::ch6SessionAllowed(
             awdlSchedCh6 && awdlSchedCh6Added && awdlSchedCh6Gen == sc->sc_generation,
             uint8_t(awdlSchedSpStation), kAwdlSchedCh6Channel);
+        if (rtNoCh6 && ch6Ready)
+            ++awdlSchedCh6SuppressedRealtime;
+        const bool ch6Allowed = !rtNoCh6 && ch6Ready;
         if (awdlSchedCh6Peer && usable && ch6Allowed && awdlCoexPeer5GUS && nowUS - awdlCoexPeer5GUS < kAwdlSchedCh6PeerFreshUS) {
             for (unsigned n = 0; n < 16; ++n)
                 if (awdlCoexPeerSeq[n] == kAwdlSchedCh6Channel && ch6Plan[n] != kAwdlSchedCh6Channel &&
@@ -27712,6 +27762,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexOverlap80 = PE_parse_boot_argn("-itlawdloverlap80", &dummy, sizeof(dummy));
         awdlCoexNoSearch6 = itlResFlag("-itlawdlnosearch6", kItlResWork);
         awdlCoexRtgShareOff = PE_parse_boot_argn("-itlawdlnortgshare", &dummy, sizeof(dummy));
+        awdlCoexRtGate = PE_parse_boot_argn("-itlawdlrtgate", &dummy, sizeof(dummy));
+        awdlCoexRtNoCh6 = PE_parse_boot_argn("-itlawdlrtnoch6", &dummy, sizeof(dummy));
         awdlSchedSp = itlResFlag("-itlschedsp", kItlResWork);
         awdlSchedStatusPublish();   // ITLAWDLSchedStatus from the start, "off (...)" included
         itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);

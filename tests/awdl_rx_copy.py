@@ -32,6 +32,8 @@ struct MockLLW {
         return true;
     }
 };
+static unsigned llwTouches=0;
+static void itlAWDLTouchLlwTraffic() { ++llwTouches; }
 struct ItlAWDLInterface:Owner {
     bool dataCopyProbeEnabled=true,nativeStarted=true;
     unsigned dataCopyAttempts=0,dataCopySuccess=0,dataDelivered=0,dataDeliverFailed=0;
@@ -96,7 +98,7 @@ int main() {
     size_t plainLen=0;
     assert(ItlAWDL::buildPlainIPv6DataPayload(ip,40,plain+24,48,&plainLen)==ItlAWDL::BuildResult::Ready && plainLen==48);
     other.observeDataFrame(plain,76);
-    assert(other.llw.delivered==1 && enqueues==before && !other.dataDelivered);
+    assert(other.llw.delivered==1 && llwTouches==1 && enqueues==before && !other.dataDelivered);
     puts("bounded real-frame RX copy/delivery/cleanup: passed (host mocks only)");
 }
 '''

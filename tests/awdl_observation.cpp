@@ -95,6 +95,16 @@ static void testPendingAddbaRequests() {
     assert(pending.note(first));
     pending.keepPeer(own);
     assert(pending.empty() && pending.note(next));
+    // Highest ready TID wins so real-time llw0 video (TID 7) is negotiated ahead of bulk (TID 0).
+    pending.clear();
+    AddbaRequest t0 = first, t5 = first, t7 = first;
+    t0.tid = 0; t0.token = 1;
+    t5.tid = 5; t5.token = 2;
+    t7.tid = 7; t7.token = 3;
+    assert(pending.note(t0) && pending.note(t5) && pending.note(t7));
+    assert(pending.take(0, result) && result.tid == 7 && result.token == 3);
+    assert(pending.take(0, result) && result.tid == 5 && result.token == 2);
+    assert(pending.take(0, result) && result.tid == 0 && result.token == 1 && pending.empty());
 }
 
 static void testBlockAckSend() {

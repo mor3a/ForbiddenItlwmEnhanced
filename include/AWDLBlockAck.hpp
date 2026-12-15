@@ -45,7 +45,9 @@ struct PendingAddbaRequests {
         const unsigned ready = pending & ~blocked;
         if (!ready)
             return false;
-        const unsigned tid = __builtin_ctz(ready);
+        // Pick the highest pending TID first so real-time llw0 traffic (TID 7) is not
+        // queued behind best-effort bulk traffic (TID 0) when a peer opens multiple TIDs.
+        const unsigned tid = 31U - unsigned(__builtin_clz(ready));
         request = requests[tid];
         discard(tid);
         return true;

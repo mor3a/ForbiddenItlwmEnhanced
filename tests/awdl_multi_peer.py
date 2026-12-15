@@ -38,6 +38,7 @@ bodies = "\n".join([
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
+    static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
     method("void ItlIwx::\nawdlCoexPeerPauseStep("),
 ])
@@ -104,6 +105,9 @@ static struct { void noteEvent(uint64_t, char, uint8_t) {} } awdlSlotDiagState;
 static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPeerPauses, awdlCoexPauseResumeFailures,
     awdlCoexResumeRetirements;
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
+static bool awdlCoexRtGate;
+static volatile uint64_t awdlCoexLlwUntilUS;
+static uint32_t awdlCoexRtGateBypass;
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
 static uint32_t awdlSchedSecondPeerHere;
 static bool awdlSchedSecondPeerThere(ieee80211com *, const ItlAWDL::PeerSchedule &, uint64_t) { return false; }
@@ -483,6 +487,18 @@ int main() {
         awdlCoexGate = false;
         assert(!awdlPeerGateClosed(d, clockUS));                            // -itlawdlcoexnogate
         awdlCoexGate = true;
+        // -itlawdlrtgate: off by default, idle llw0 keeps gate closed, active llw0 lease bypasses gate.
+        awdlCoexRtGateBypass = 0;
+        awdlCoexRtGate = false;
+        awdlCoexLlwUntilUS = clockUS + 5000000ULL;
+        assert(awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 0);
+        awdlCoexRtGate = true;
+        awdlCoexLlwUntilUS = 0;
+        assert(awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 0);
+        awdlCoexLlwUntilUS = clockUS + 5000000ULL;
+        assert(!awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 1);
+        awdlCoexRtGate = false;
+        awdlCoexLlwUntilUS = 0;
         d.scheduleToken = awdlCoexToken + 1;                                // a schedule from another listener
         assert(!awdlPeerGateClosed(d, clockUS));
         hardware.txq[6].queued = 0;
