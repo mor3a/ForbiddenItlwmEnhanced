@@ -8,7 +8,8 @@ APP_BUNDLE="$BUILD_DIR/AirPodsMode.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 
-swiftc -O \
+clang -O2 -fobjc-arc -arch x86_64 -mmacosx-version-min=13.0 -c "$SCRIPT_DIR/Spatial.m" -o "$BUILD_DIR/Spatial.o"
+swiftc -O -import-objc-header "$SCRIPT_DIR/Spatial.h" "$BUILD_DIR/Spatial.o" -framework AVFoundation -framework CoreMedia \
     -target x86_64-apple-macos13.0 \
     -framework Cocoa \
     -framework CoreAudio \
@@ -17,6 +18,7 @@ swiftc -O \
 
 cp "$SCRIPT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 
+codesign --force --sign - "$APP_BUNDLE"
 echo "Built: $APP_BUNDLE"
 
 if [[ "${1:-}" == "--install" ]]; then

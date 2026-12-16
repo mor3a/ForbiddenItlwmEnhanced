@@ -46,6 +46,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { defaults.set(newValue, forKey: preferredNonBTInputUIDKey) }
     }
 
+    private var spatialSession: AnyObject?
+    private var spatialUID: String?
+    private var spatialEnabled = UserDefaults.standard.bool(forKey: "spatialAllApps")
+    private lazy var spatialItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Spatial Audio (All Apps)", action: #selector(toggleSpatial), keyEquivalent: "")
+        item.target = self
+        return item
+    }()
+
+    @objc private func toggleSpatial() {
+        spatialEnabled.toggle()
+        UserDefaults.standard.set(spatialEnabled, forKey: "spatialAllApps")
+        refresh()
+    }
+
+    private func updateSpatial() {
+        guard #available(macOS 14.2, *) else { return }
+        var id: AudioObjectID = 0
+        var size = UInt32(MemoryLayout.size(ofValue: id))
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let ok = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr
+        let eligible = spatialEnabled && ok && id != 0 && isBluetooth(id)
+            && deviceName(id)?.localizedCaseInsensitiveContains("AirPods") == true && sampleRate(id) >= 44100
+        let uid = eligible ? deviceUID(id) : nil
+        var error: OSStatus = 0
+        if let session = spatialSession as? Spatial {
+            error = session.failure
+            if uid != spatialUID || error != 0 {
+                session.stop()
+                spatialSession = nil
+                spatialUID = nil
+            }
+        }
+        if let uid = uid, spatialSession == nil, error == 0 {
+            let session = Spatial()
+            error = session.start(uid)
+            if error == 0 {
+                spatialSession = session
+                spatialUID = uid
+            }
+        }
+        if error != 0 {
+            spatialEnabled = false
+            UserDefaults.standard.set(false, forKey: "spatialAllApps")
+            let alert = NSAlert()
+            alert.messageText = "Spatial Audio stopped (\(error))"
+            alert.informativeText = "Normal output restored. Check System Audio Recording permission and reconnect AirPods before retrying."
+            DispatchQueue.main.async { alert.runModal() }
+        }
+        spatialItem.state = spatialEnabled ? .on : .off
+        spatialItem.title = spatialEnabled && uid == nil ? "Spatial Audio (Waiting for AirPods)" : "Spatial Audio (All Apps)"
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: [autoHandsFreeLockKey: false])
 
@@ -59,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(defaultInputItem)
         menu.addItem(rateItem)
         menu.addItem(.separator())
+        if #available(macOS 14.2, *) { menu.addItem(spatialItem) }
         menu.addItem(lockItem)
         menu.addItem(lockStatusItem)
         menu.addItem(.separator())
@@ -95,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if #available(macOS 14.2, *) { (spatialSession as? Spatial)?.stop() }
         _ = setKernelHfpLock(false)
     }
 
@@ -348,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
+        updateSpatial()
         var outDev: AudioObjectID?
         var inDev: AudioObjectID?
         var displayName = ""
