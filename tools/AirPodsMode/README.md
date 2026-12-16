@@ -18,7 +18,7 @@ Lightweight macOS menu bar utility bundled with the `ForbiddenItlwm` fork by `mo
 
 On macOS 14.2 or later, select AirPods as the default stereo output and enable **Spatial Audio (All Apps)**. Allow system audio capture when prompted. The switch starts off and remembers your choice. Turn it off or quit to restore direct playback. The app pauses routing when the default output leaves AirPods or switches to a low-rate call profile.
 
-This experimental mode requires working native Spatial Audio and Mono Audio turned off. It routes capturable app audio from the AirPods output through a private Core Audio tap, excluding AirPodsMode itself. Audio stays in memory. The renderer places left and right in the front pair of a 5.1 layout, with four silent channels. It does not decode Atmos or preserve an original surround mix. macOS controls spatial rendering and head tracking. Protected content may bypass capture. Expect extra latency, especially for video, calls and games.
+This experimental mode requires working native Spatial Audio and Mono Audio turned off. It routes capturable app audio from the AirPods output through a private Core Audio tap, excluding AirPodsMode itself. The captured stereo samples stay in memory. AVPlayer uses a temporary sparse WAV containing silence as a playback clock. A processing tap supplies the live left and right channels before macOS applies Spatialize Stereo. No gain or synthetic surround channels are added. Use Control Center to select Fixed or Head Tracked when available. It does not decode Atmos or preserve an original surround mix. macOS controls spatial rendering and head tracking. Protected content may bypass capture. Expect extra latency, especially for video, calls and games.
 
 ## Build & Install
 

@@ -3,6 +3,8 @@
 #import "Spatial.h"
 #import <AVFoundation/AVFoundation.h>
 #import <stdatomic.h>
+#import <MediaToolbox/MediaToolbox.h>
+#import <unistd.h>
 
 // The device callback only copies PCM. Never allocate or call AVFoundation here.
 enum { capacity = 16384 };
@@ -10,6 +12,9 @@ typedef struct {
     float samples[capacity][2];
     atomic_uint write, read;
     atomic_int error;
+    atomic_uint rendered;
+    unsigned rate;
+    bool primed;
 } Ring;
 
 static OSStatus capture(AudioDeviceID device, const AudioTimeStamp *now,
@@ -38,28 +43,99 @@ static OSStatus capture(AudioDeviceID device, const AudioTimeStamp *now,
     return noErr;
 }
 
+// The processing tap can outlive the player during a route change.
+static void retainRing(MTAudioProcessingTapRef tap, void *context, void **storage) {
+    *storage = (void *)CFRetain(context);
+}
+static void releaseRing(MTAudioProcessingTapRef tap) {
+    CFRelease(MTAudioProcessingTapGetStorage(tap));
+}
+static Ring *ringForTap(MTAudioProcessingTapRef tap) {
+    return (Ring *)CFDataGetBytePtr(MTAudioProcessingTapGetStorage(tap));
+}
+static void preparePCM(MTAudioProcessingTapRef tap, CMItemCount maxFrames,
+                       const AudioStreamBasicDescription *format) {
+    Ring *r = ringForTap(tap);
+    if (format->mChannelsPerFrame != 2 || format->mSampleRate != r->rate ||
+        format->mBitsPerChannel != 32 || !(format->mFormatFlags & kAudioFormatFlagIsFloat))
+        atomic_store(&r->error,kAudioFormatUnsupportedDataFormatError);
+}
+
+static void renderPCM(MTAudioProcessingTapRef tap, CMItemCount count,
+    MTAudioProcessingTapFlags flags, AudioBufferList *buffers,
+    CMItemCount *frames, MTAudioProcessingTapFlags *outFlags) {
+    Ring *r = ringForTap(tap);
+    OSStatus err = MTAudioProcessingTapGetSourceAudio(tap,count,buffers,outFlags,NULL,frames);
+    if (err) { atomic_store(&r->error,err); *frames=0; return; }
+    if (*frames <= 0 || atomic_load(&r->error)) return;
+    AudioBuffer *a=buffers->mBuffers;
+    bool split=buffers->mNumberBuffers==2;
+    unsigned n=(unsigned)*frames;
+    if ((!split && buffers->mNumberBuffers!=1) || !a->mData ||
+        a->mDataByteSize < n*(split?4:8) ||
+        (split && (!a[1].mData || a[1].mDataByteSize<n*4))) {
+        atomic_store(&r->error,kAudioFormatUnsupportedDataFormatError);
+        return;
+    }
+    atomic_fetch_add(&r->rendered,n);
+    unsigned pos=atomic_load(&r->read);
+    unsigned available=atomic_load(&r->write)-pos;
+    if (!r->primed && available < r->rate/8) return;
+    if (available < n) { r->primed=false; return; }
+    if (!r->primed) pos += available - MAX(n,r->rate/8);
+    r->primed=true;
+    float *left=a->mData, *right=split ? a[1].mData : left+1;
+    for (unsigned i=0;i<n;i++) {
+        unsigned index=(pos+i)%capacity;
+        left[i*(split?1:2)]=r->samples[index][0];
+        right[i*(split?1:2)]=r->samples[index][1];
+    }
+    atomic_store(&r->read,pos+n);
+}
+
+// AVPlayer needs a timed media track. This sparse file contains only a WAV
+// header and silence. Live stereo samples exist exclusively in the RAM ring.
+static NSURL *silentTrack(unsigned rate) {
+    uint32_t bytes=rate*4*10800;
+    uint32_t header[]={0x46464952,bytes+36,0x45564157,0x20746d66,16,0x00020001,
+                       rate,rate*4,0x00100004,0x61746164,bytes};
+    NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"wav"]]];
+    int fd=open(url.fileSystemRepresentation,O_CREAT|O_EXCL|O_WRONLY,0600);
+    if (fd<0) return nil;
+    BOOL ok=write(fd,header,sizeof(header))==sizeof(header) && !ftruncate(fd,sizeof(header)+bytes);
+    close(fd);
+    if (!ok) { unlink(url.fileSystemRepresentation); return nil; }
+    return url;
+}
+
 @implementation Spatial {
-    Ring _ring;
+    NSMutableData *_storage;
+    Ring *_ring;
     AudioObjectID _tap, _aggregate;
     AudioDeviceIOProcID _proc;
-    AVSampleBufferAudioRenderer *_renderer;
-    AVSampleBufferRenderSynchronizer *_sync;
-    CMAudioFormatDescriptionRef _format;
-    dispatch_source_t _timer;
-    dispatch_queue_t _queue;
-    int _rate;
-    int64_t _frame;
-    BOOL _playing;
-    CFTimeInterval _lastData;
+    AVPlayer *_player;
+    NSURL *_silence;
+    unsigned _lastRead, _lastWrite;
+    CFAbsoluteTime _lastProgress;
+    id _endObserver;
 }
-- (OSStatus)failure { return atomic_load(&_ring.error); }
-
+- (OSStatus)failure {
+    if (!_ring) return 0;
+    if (_player.currentItem.status==AVPlayerItemStatusFailed) return (int)_player.currentItem.error.code ?: -2;
+    unsigned read=atomic_load(&_ring->rendered), write=atomic_load(&_ring->write);
+    if (read!=_lastRead && write!=_lastWrite) {
+        _lastRead=read; _lastWrite=write;
+        _lastProgress=CFAbsoluteTimeGetCurrent();
+    }
+    if (CFAbsoluteTimeGetCurrent()-_lastProgress>5) return -3;
+    return atomic_load(&_ring->error);
+}
 - (OSStatus)start:(NSString *)uid {
     [self stop];
-    atomic_store(&_ring.error, 0);
-    atomic_store(&_ring.write, 0);
-    atomic_store(&_ring.read, 0);
-    OSStatus err = [self prepare:uid];
+    _storage=[NSMutableData dataWithLength:sizeof(Ring)];
+    _ring=_storage.mutableBytes;
+    OSStatus err=[self prepare:uid];
     if (err) [self stop];
     return err;
 }
@@ -86,14 +162,38 @@ static OSStatus capture(AudioDeviceID device, const AudioTimeStamp *now,
         || asbd.mBitsPerChannel != 32 || asbd.mChannelsPerFrame != 2
         || (asbd.mSampleRate != 44100 && asbd.mSampleRate != 48000))
         return kAudioFormatUnsupportedDataFormatError;
-    _rate = asbd.mSampleRate;
-    asbd.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-    asbd.mBytesPerFrame = asbd.mBytesPerPacket = 24;
-    asbd.mChannelsPerFrame = 6;
-    asbd.mFramesPerPacket = 1;
-    AudioChannelLayout layout = {.mChannelLayoutTag=kAudioChannelLayoutTag_MPEG_5_1_A};
-    err = CMAudioFormatDescriptionCreate(NULL,&asbd,sizeof(layout),&layout,0,NULL,NULL,&_format);
+    _ring->rate=(unsigned)asbd.mSampleRate;
+    _silence=silentTrack(_ring->rate);
+    if (!_silence) return -4;
+    AVURLAsset *asset=[AVURLAsset URLAssetWithURL:_silence options:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    AVAssetTrack *track=[asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+#pragma clang diagnostic pop
+    if (!track) return -5;
+    AVMutableAudioMixInputParameters *params=[AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+    MTAudioProcessingTapCallbacks cb={};
+    cb.clientInfo=(__bridge void *)_storage;
+    cb.init=retainRing;
+    cb.finalize=releaseRing;
+    cb.prepare=preparePCM;
+    cb.process=renderPCM;
+    MTAudioProcessingTapRef processor=NULL;
+    err=MTAudioProcessingTapCreate(NULL,&cb,kMTAudioProcessingTapCreationFlag_PostEffects,&processor);
     if (err) return err;
+    params.audioTapProcessor=processor;
+    CFRelease(processor);
+    AVMutableAudioMix *mix=[AVMutableAudioMix audioMix];
+    mix.inputParameters=@[params];
+    AVPlayerItem *item=[AVPlayerItem playerItemWithAsset:asset];
+    item.audioMix=mix;
+    item.allowedAudioSpatializationFormats=AVAudioSpatializationFormatMonoAndStereo;
+    _player=[AVPlayer playerWithPlayerItem:item];
+    __weak AVPlayer *weakPlayer=_player;
+    _endObserver=[NSNotificationCenter.defaultCenter addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+        object:item queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            [weakPlayer seekToTime:kCMTimeZero completionHandler:^(BOOL done){ if(done) [weakPlayer play]; }];
+        }];
     NSDictionary *spec = @{
         @kAudioAggregateDeviceNameKey: @"AirPodsMode Stereo",
         @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
@@ -103,79 +203,23 @@ static OSStatus capture(AudioDeviceID device, const AudioTimeStamp *now,
     };
     err = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)spec,&_aggregate);
     if (err) return err;
-    _renderer = [AVSampleBufferAudioRenderer new];
-
-    _renderer.allowedAudioSpatializationFormats = AVAudioSpatializationFormatMonoStereoAndMultichannel;
-    _sync = [AVSampleBufferRenderSynchronizer new];
-    [_sync addRenderer:_renderer];
-    _sync.delaysRateChangeUntilHasSufficientMediaData = NO;
-
-    err = AudioDeviceCreateIOProcID(_aggregate,capture,&_ring,&_proc);
+    err=AudioDeviceCreateIOProcID(_aggregate,capture,_ring,&_proc);
     if (err) return err;
-    err = AudioDeviceStart(_aggregate,_proc);
+    err=AudioDeviceStart(_aggregate,_proc);
     if (err) return err;
-    _queue = dispatch_queue_create("com.mor3a.spatial",DISPATCH_QUEUE_SERIAL);
-    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,_queue);
-    dispatch_source_set_timer(_timer,DISPATCH_TIME_NOW,10*NSEC_PER_MSEC,NSEC_PER_MSEC);
-    __weak Spatial *weakSelf = self;
-    _lastData = CFAbsoluteTimeGetCurrent();
-    dispatch_source_set_event_handler(_timer, ^{ [weakSelf drain]; });
-    dispatch_resume(_timer);
+    _lastProgress=CFAbsoluteTimeGetCurrent();
+    [_player play];
     return 0;
 }
 
-- (void)drain {
-    if (self.failure) return;
-    if (_renderer.status == AVQueuedSampleBufferRenderingStatusFailed ||
-        CFAbsoluteTimeGetCurrent() - _lastData > 3) {
-        atomic_store(&_ring.error, (int)_renderer.error.code ?: -2);
-        return;
-    }
-    unsigned r = atomic_load(&_ring.read);
-    unsigned n = atomic_load(&_ring.write) - r;
-    if (!n || !_renderer.readyForMoreMediaData) return;
-    _lastData = CFAbsoluteTimeGetCurrent();
-    // The timebase includes Bluetooth output latency. Never flush on normal jitter.
-    double lead = (double)_frame / _rate - CMTimeGetSeconds(_sync.currentTime);
-    if (_playing && (lead < -0.3 || lead > 1.5)) {
-        atomic_store(&_ring.error,-3);
-        return;
-    }
-    // Keep stereo in front L/R. Leave the other channels silent.
-    float pcm[capacity][6];
-    memset(pcm,0,n*sizeof(pcm[0]));
-    for (unsigned i=0; i<n; i++)
-        memcpy(pcm[i],_ring.samples[(r+i)%capacity],sizeof(_ring.samples[0]));
-    atomic_store(&_ring.read,r+n);
-    AudioBufferList list = {1,{{6,n*24,pcm}}};
-    CMSampleBufferRef buf = NULL;
-    CMSampleTimingInfo timing = {CMTimeMake(1,_rate),CMTimeMake(_frame,_rate),kCMTimeInvalid};
-    OSStatus err = CMSampleBufferCreate(NULL,NULL,false,NULL,NULL,_format,n,1,&timing,0,NULL,&buf);
-    if (!err) err = CMSampleBufferSetDataBufferFromAudioBufferList(buf,NULL,NULL,0,&list);
-    if (!err) err = CMSampleBufferSetDataReady(buf);
-    if (!err) {
-        [_renderer enqueueSampleBuffer:buf];
-        _frame += n;
-        if (!_playing && _frame >= _rate/20) {
-            [_sync setRate:1 time:kCMTimeZero];
-            _playing = YES;
-        }
-    } else atomic_store(&_ring.error,err);
-    if (buf) CFRelease(buf);
-}
-
 - (void)stop {
-    if (_timer) {
-        dispatch_source_cancel(_timer);
-        dispatch_sync(_queue, ^{});
-        _timer = nil;
-    }
-    [_sync setRate:0 time:kCMTimeZero];
-    [_renderer flush];
-    _sync = nil;
-    _renderer = nil;
-    _frame = 0;
-    _playing = NO;
+    if (_endObserver) [NSNotificationCenter.defaultCenter removeObserver:_endObserver];
+    _endObserver=nil;
+    [_player pause];
+    [_player replaceCurrentItemWithPlayerItem:nil];
+    _player=nil;
+    if (_silence) unlink(_silence.fileSystemRepresentation);
+    _silence=nil;
     if (_proc) {
         AudioDeviceStop(_aggregate,_proc);
         AudioDeviceDestroyIOProcID(_aggregate,_proc);
@@ -184,6 +228,7 @@ static OSStatus capture(AudioDeviceID device, const AudioTimeStamp *now,
     if (_aggregate) AudioHardwareDestroyAggregateDevice(_aggregate);
     if (_tap) AudioHardwareDestroyProcessTap(_tap);
     _aggregate = _tap = 0;
-    if (_format) { CFRelease(_format); _format = NULL; }
+    _ring=NULL;
+    _storage=nil;
 }
 @end
